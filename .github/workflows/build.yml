@@ -1,0 +1,282 @@
+name: Build Android APK
+
+on:
+  push:
+    branches: [ "**" ]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Set up Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          flutter-version: '3.27.1'
+          channel: 'stable'
+          cache: true
+
+      - name: Generate Android platform files
+        run: |
+          flutter create --platforms=android --org com.bashar.afdalnet --project-name afdal_net .
+          rm -rf test
+
+      - name: Configure Android SDK, AGP, Gradle, Kotlin, and Manifest
+        run: |
+          python3 - <<'PY'
+          import re
+          import textwrap
+          from pathlib import Path
+
+          # 1. AndroidManifest.xml: permissions, cleartext HTTP, queries, Arabic label
+          manifest_path = Path("android/app/src/main/AndroidManifest.xml")
+          content = manifest_path.read_text(encoding="utf-8")
+
+          perms = [
+              '<uses-permission android:name="android.permission.INTERNET" />',
+              '<uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />',
+          ]
+          for p in perms:
+              if p not in content:
+                  content = content.replace("<application", f"{p}\n    <application", 1)
+
+          if "android:usesCleartextTraffic=" not in content:
+              content = content.replace(
+                  "<application",
+                  '<application\n        android:usesCleartextTraffic="true"',
+                  1,
+              )
+
+          content = re.sub(
+              r'android:label="[^"]*"',
+              'android:label="شبكة الأفضل نت"',
+              content,
+              count=1,
+          )
+
+          queries_block = textwrap.dedent('''\
+              <queries>
+                  <intent>
+                      <action android:name="android.intent.action.PROCESS_TEXT"/>
+                      <data android:mimeType="text/plain"/>
+                  </intent>
+                  <intent>
+                      <action android:name="android.intent.action.VIEW" />
+                      <data android:scheme="https" />
+                  </intent>
+                  <intent>
+                      <action android:name="android.intent.action.VIEW" />
+                      <data android:scheme="http" />
+                  </intent>
+                  <intent>
+                      <action android:name="android.intent.action.DIAL" />
+                      <data android:scheme="tel" />
+                  </intent>
+                  <intent>
+                      <action android:name="android.intent.action.VIEW" />
+                      <data android:scheme="whatsapp" />
+                  </intent>
+              </queries>''').strip()
+
+          if "<queries>" in content:
+              content = re.sub(r"<queries>.*?</queries>", queries_block, content, count=1, flags=re.S)
+          else:
+              content = content.replace("</manifest>", f"    {queries_block}\n</manifest>", 1)
+
+          manifest_path.write_text(content, encoding="utf-8")
+
+          # 2. Gradle Wrapper -> 8.11.1
+          wrapper_path = Path("android/gradle/wrapper/gradle-wrapper.properties")
+          if wrapper_path.exists():
+              w_text = wrapper_path.read_text(encoding="utf-8")
+              w_text = re.sub(
+                  r"distributionUrl=.*",
+                  lambda _: r"distributionUrl=https\://services.gradle.org/distributions/gradle-8.11.1-all.zip",
+                  w_text,
+              )
+              wrapper_path.write_text(w_text, encoding="utf-8")
+
+          # 3. settings.gradle(.kts): AGP -> 8.9.1, Kotlin -> 2.1.0
+          for sp in [Path("android/settings.gradle"), Path("android/settings.gradle.kts")]:
+              if sp.exists():
+                  s_text = sp.read_text(encoding="utf-8")
+                  s_text = re.sub(
+                      r'(id\s*\(?\s*["\']com\.android\.application["\']\s*\)?\s*version\s+["\'])[^"\']+(["\'])',
+                      r"\g<1>8.9.1\g<2>",
+                      s_text,
+                  )
+                  s_text = re.sub(
+                      r'(id\s*\(?\s*["\']org\.jetbrains\.kotlin\.android["\']\s*\)?\s*version\s+["\'])[^"\']+(["\'])',
+                      r"\g<1>2.1.0\g<2>",
+                      s_text,
+                  )
+                  sp.write_text(s_text, encoding="utf-8")
+
+          # 4. App build.gradle (Groovy) or build.gradle.kts
+          app_groovy = Path("android/app/build.gradle")
+          app_kts = Path("android/app/build.gradle.kts")
+
+          if app_groovy.exists():
+              if app_kts.exists():
+                  app_kts.unlink()
+              app_groovy.write_text(textwrap.dedent('''\
+                  plugins {
+                      id "com.android.application"
+                      id "kotlin-android"
+                      id "dev.flutter.flutter-gradle-plugin"
+                  }
+
+                  def localProperties = new Properties()
+                  def localPropertiesFile = rootProject.file("local.properties")
+                  if (localPropertiesFile.exists()) {
+                      localPropertiesFile.withReader("UTF-8") { reader ->
+                          localProperties.load(reader)
+                      }
+                  }
+
+                  def flutterVersionCode = localProperties.getProperty("flutter.versionCode") ?: "1"
+                  def flutterVersionName = localProperties.getProperty("flutter.versionName") ?: "1.0.0"
+
+                  android {
+                      namespace = "com.bashar.afdalnet"
+                      compileSdk = 36
+                      ndkVersion = flutter.ndkVersion
+
+                      compileOptions {
+                          sourceCompatibility = JavaVersion.VERSION_17
+                          targetCompatibility = JavaVersion.VERSION_17
+                      }
+
+                      kotlinOptions {
+                          jvmTarget = "17"
+                      }
+
+                      defaultConfig {
+                          applicationId = "com.bashar.afdalnet"
+                          minSdk = 23
+                          targetSdk = 35
+                          versionCode = flutterVersionCode.toInteger()
+                          versionName = flutterVersionName
+                      }
+
+                      buildTypes {
+                          release {
+                              signingConfig = signingConfigs.debug
+                              minifyEnabled false
+                              shrinkResources false
+                          }
+                      }
+                  }
+
+                  flutter {
+                      source = "../.."
+                  }
+              '''), encoding="utf-8")
+          else:
+              app_kts.write_text(textwrap.dedent('''\
+                  plugins {
+                      id("com.android.application")
+                      id("kotlin-android")
+                      id("dev.flutter.flutter-gradle-plugin")
+                  }
+
+                  android {
+                      namespace = "com.bashar.afdalnet"
+                      compileSdk = 36
+                      ndkVersion = flutter.ndkVersion
+
+                      compileOptions {
+                          sourceCompatibility = JavaVersion.VERSION_17
+                          targetCompatibility = JavaVersion.VERSION_17
+                      }
+
+                      kotlinOptions {
+                          jvmTarget = "17"
+                      }
+
+                      defaultConfig {
+                          applicationId = "com.bashar.afdalnet"
+                          minSdk = 23
+                          targetSdk = 35
+                          versionCode = 1
+                          versionName = "1.0.0"
+                      }
+
+                      buildTypes {
+                          release {
+                              signingConfig = signingConfigs.getByName("debug")
+                              isMinifyEnabled = false
+                              isShrinkResources = false
+                          }
+                      }
+                  }
+
+                  flutter {
+                      source = "../.."
+                  }
+              '''), encoding="utf-8")
+
+          # 5. Upgrade plugin subprojects with compileSdk < 36 up to 36
+          root_groovy = Path("android/build.gradle")
+          if root_groovy.exists():
+              rg_text = root_groovy.read_text(encoding="utf-8")
+              if "androidExt.compileSdk" not in rg_text:
+                  hook = textwrap.dedent('''\
+                      subprojects { subproject ->
+                          if (subproject.name != "app" && !subproject.state.executed) {
+                              subproject.afterEvaluate {
+                                  def androidExt = subproject.extensions.findByName("android")
+                                  if (androidExt != null) {
+                                      try {
+                                          if (androidExt.compileSdk == null || androidExt.compileSdk < 36) {
+                                              androidExt.compileSdk = 36
+                                          }
+                                      } catch (ignored) {
+                                          try {
+                                              androidExt.compileSdkVersion(36)
+                                          } catch (ignored2) {}
+                                      }
+                                  }
+                              }
+                          }
+                      }
+                  ''')
+                  new_rg_text, n = re.subn(
+                      r"(subprojects\s*\{\s*project\.evaluationDependsOn\([^)]+\)\s*\})",
+                      lambda m: hook + "\n" + m.group(1),
+                      rg_text,
+                      count=1,
+                  )
+                  if n == 0:
+                      new_rg_text = rg_text + "\n" + hook
+                  root_groovy.write_text(new_rg_text, encoding="utf-8")
+          PY
+
+      - name: Ensure Android SDK 36 and licenses
+        run: |
+          SDK_DIR="${ANDROID_HOME:-$ANDROID_SDK_ROOT}"
+          if [ -n "$SDK_DIR" ] && [ -x "$SDK_DIR/cmdline-tools/latest/bin/sdkmanager" ]; then
+            yes | "$SDK_DIR/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null 2>&1 || true
+            "$SDK_DIR/cmdline-tools/latest/bin/sdkmanager" "platforms;android-36" "build-tools;35.0.0" || true
+          fi
+
+      - name: Install dependencies
+        run: flutter pub get
+
+      - name: Build APK
+        run: flutter build apk --release
+
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: afdal-net-release-apk
+          path: build/app/outputs/flutter-apk/app-release.apk
